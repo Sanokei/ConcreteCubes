@@ -1,0 +1,148 @@
+#pragma kernel ApplyBrush
+#pragma kernel ApplyBrushSmooth
+#pragma kernel ApplyBrushFlatten
+#pragma kernel BlendOffsets
+#pragma kernel ClearOffsets
+
+uint3 Dims;
+float GridScale;
+float3 BrushPos;
+float BrushRadius;
+float BrushStrength;
+int FalloffType;
+float FalloffPower;
+float FlattenHeight;
+
+RWStructuredBuffer<float> Offsets;
+RWStructuredBuffer<float> Voxels;
+
+float CalculateFalloff(float dist, float radius)
+{
+    float t = saturate(dist / radius);
+
+    switch (FalloffType)
+    {
+        case 0: // Linear
+            return 1.0 - t;
+        case 1: // Smooth (smoothstep)
+            return 1.0 - smoothstep(0.0, 1.0, t);
+        case 2: // Quadratic
+            return pow(1.0 - t, FalloffPower);
+        case 3: // Constant
+            return 1.0;
+        default:
+            return 1.0 - t;
+    }
+}
+
+uint GetIndex(uint3 id)
+{
+    return id.x + Dims.x * (id.y + Dims.y * id.z);
+}
+
+float3 GetLocalPos(uint3 id)
+{
+    float3 dimsHalf = (float3)Dims * 0.5;
+    return GridScale * (id + 0.5 - dimsHalf);
+}
+
+[numthreads(8, 8, 8)]
+void ApplyBrush(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id >= Dims)) return;
+
+    float3 localPos = GetLocalPos(id);
+    float dist = distance(localPos, BrushPos);
+
+    if (dist >= BrushRadius) return;
+
+    float falloff = CalculateFalloff(dist, BrushRadius);
+    float delta = BrushStrength * falloff;
+
+    uint index = GetIndex(id);
+    Offsets[index] += delta;
+}
+
+[numthreads(8, 8, 8)]
+void ApplyBrushSmooth(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id >= Dims)) return;
+
+    float3 localPos = GetLocalPos(id);
+    float dist = distance(localPos, BrushPos);
+
+    if (dist >= BrushRadius) return;
+
+    uint index = GetIndex(id);
+    float current = Voxels[index];
+
+    // Sample neighbors in a 3x3x3 grid
+    float sum = 0.0;
+    int count = 0;
+
+    for (int dz = -1; dz <= 1; dz++)
+    {
+        for (int dy = -1; dy <= 1; dy++)
+        {
+            for (int dx = -1; dx <= 1; dx++)
+            {
+                int3 nid = (int3)id + int3(dx, dy, dz);
+                if (all(nid >= 0) && all(nid < (int3)Dims))
+                {
+                    uint nindex = nid.x + Dims.x * (nid.y + Dims.y * nid.z);
+                    sum += Voxels[nindex];
+                    count++;
+                }
+            }
+        }
+    }
+
+    float average = sum / (float)count;
+    float falloff = CalculateFalloff(dist, BrushRadius);
+    float blend = BrushStrength * falloff;
+
+    // Move toward the average based on strength and falloff
+    Offsets[index] += (average - current) * blend;
+}
+
+[numthreads(8, 8, 8)]
+void ApplyBrushFlatten(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id >= Dims)) return;
+
+    float3 localPos = GetLocalPos(id);
+    float dist = distance(localPos, BrushPos);
+
+    if (dist >= BrushRadius) return;
+
+    uint index = GetIndex(id);
+    float current = Voxels[index];
+
+    // Calculate SDF value that would represent the target height plane
+    // For a horizontal plane at FlattenHeight, the SDF is simply (y - FlattenHeight)
+    float targetSdf = localPos.y - FlattenHeight;
+
+    float falloff = CalculateFalloff(dist, BrushRadius);
+    float blend = BrushStrength * falloff;
+
+    // Move toward the target SDF
+    Offsets[index] += (targetSdf - current) * blend;
+}
+
+[numthreads(8, 8, 8)]
+void BlendOffsets(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id >= Dims)) return;
+
+    uint index = GetIndex(id);
+    Voxels[index] += Offsets[index];
+}
+
+[numthreads(8, 8, 8)]
+void ClearOffsets(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id >= Dims)) return;
+
+    uint index = GetIndex(id);
+    Offsets[index] = 0.0;
+}

@@ -1,0 +1,182 @@
+#pragma kernel PrimitiveSdfField
+#pragma kernel EvaluateMultiplePrimitives
+
+uint3 Dims;
+float GridScale;
+
+// Single primitive parameters (legacy support)
+int PrimitiveType;
+float3 PrimitiveSize;
+float3 PrimitiveCenter;
+
+// Multiple primitives support
+struct PrimitiveData
+{
+    float4x4 InverseTransform;
+    float4 Params;
+    int Type;
+    int Operation;
+    float BlendRadius;
+    float Padding;
+};
+
+StructuredBuffer<PrimitiveData> Primitives;
+uint PrimitiveCount;
+float BaseSdfValue;
+
+RWStructuredBuffer<float> Voxels;
+
+// SDF Functions
+float SdfSphere(float3 p, float r)
+{
+    return length(p) - r;
+}
+
+float SdfBox(float3 p, float3 b)
+{
+    float3 q = abs(p) - b;
+    return length(max(q, 0)) + min(max(q.x, max(q.y, q.z)), 0.0);
+}
+
+float SdfCapsuleY(float3 p, float r, float h)
+{
+    float3 q = p;
+    q.y -= clamp(p.y, -h, h);
+    return length(q) - r;
+}
+
+float SdfCylinderY(float3 p, float r, float h)
+{
+    float2 d = abs(float2(length(p.xz), p.y)) - float2(r, h);
+    return min(max(d.x, d.y), 0.0) + length(max(d, 0.0));
+}
+
+// SDF Operations
+float SdfUnion(float d1, float d2)
+{
+    return min(d1, d2);
+}
+
+float SdfSubtract(float d1, float d2)
+{
+    return max(d1, -d2);
+}
+
+float SdfIntersect(float d1, float d2)
+{
+    return max(d1, d2);
+}
+
+// Smooth SDF Operations
+float SdfSmoothUnion(float d1, float d2, float k)
+{
+    if (k <= 0.0) return SdfUnion(d1, d2);
+    float h = saturate(0.5 + 0.5 * (d2 - d1) / k);
+    return lerp(d2, d1, h) - k * h * (1.0 - h);
+}
+
+float SdfSmoothSubtract(float d1, float d2, float k)
+{
+    if (k <= 0.0) return SdfSubtract(d1, d2);
+    float h = saturate(0.5 - 0.5 * (d2 + d1) / k);
+    return lerp(d1, -d2, h) + k * h * (1.0 - h);
+}
+
+float SdfSmoothIntersect(float d1, float d2, float k)
+{
+    if (k <= 0.0) return SdfIntersect(d1, d2);
+    float h = saturate(0.5 - 0.5 * (d2 - d1) / k);
+    return lerp(d2, d1, h) + k * h * (1.0 - h);
+}
+
+float EvaluatePrimitive(float3 worldPos, PrimitiveData prim)
+{
+    float3 localPos = mul(prim.InverseTransform, float4(worldPos, 1.0)).xyz;
+
+    float sdf;
+    if (prim.Type == 0)
+        sdf = SdfSphere(localPos, prim.Params.x);
+    else if (prim.Type == 1)
+        sdf = SdfBox(localPos, prim.Params.xyz);
+    else if (prim.Type == 2)
+        sdf = SdfCapsuleY(localPos, prim.Params.x, prim.Params.y);
+    else if (prim.Type == 3)
+        sdf = SdfCylinderY(localPos, prim.Params.x, prim.Params.y);
+    else
+        sdf = SdfSphere(localPos, prim.Params.x);
+
+    return sdf;
+}
+
+float CombineSdf(float currentSdf, float primSdf, int operation, float blendRadius)
+{
+    if (blendRadius > 0.0)
+    {
+        if (operation == 0)
+            return SdfSmoothUnion(currentSdf, primSdf, blendRadius);
+        else if (operation == 1)
+            return SdfSmoothSubtract(currentSdf, primSdf, blendRadius);
+        else
+            return SdfSmoothIntersect(currentSdf, primSdf, blendRadius);
+    }
+    else
+    {
+        if (operation == 0)
+            return SdfUnion(currentSdf, primSdf);
+        else if (operation == 1)
+            return SdfSubtract(currentSdf, primSdf);
+        else
+            return SdfIntersect(currentSdf, primSdf);
+    }
+}
+
+// Legacy single primitive kernel
+[numthreads(8, 8, 8)]
+void PrimitiveSdfField(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id >= Dims)) return;
+
+    float3 dimsHalf = (float3)Dims * 0.5;
+    float3 localPos = GridScale * (id + 0.5 - dimsHalf) - PrimitiveCenter;
+
+    float3 size = max(PrimitiveSize, 0.0001);
+    float radius = size.x * 0.5;
+    float halfHeight = size.y * 0.5;
+
+    float sdf;
+    if (PrimitiveType == 0)
+        sdf = SdfSphere(localPos, radius);
+    else if (PrimitiveType == 1)
+        sdf = SdfBox(localPos, size * 0.5);
+    else if (PrimitiveType == 2)
+        sdf = SdfCapsuleY(localPos, radius, halfHeight);
+    else if (PrimitiveType == 3)
+        sdf = SdfCylinderY(localPos, radius, halfHeight);
+    else
+        sdf = SdfSphere(localPos, radius);
+
+    uint index = id.x + Dims.x * (id.y + Dims.y * id.z);
+    Voxels[index] = sdf;
+}
+
+// Multi-primitive evaluation kernel
+[numthreads(8, 8, 8)]
+void EvaluateMultiplePrimitives(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id >= Dims)) return;
+
+    float3 dimsHalf = (float3)Dims * 0.5;
+    float3 worldPos = GridScale * (id + 0.5 - dimsHalf);
+
+    float sdf = BaseSdfValue;
+
+    for (uint i = 0; i < PrimitiveCount; i++)
+    {
+        PrimitiveData prim = Primitives[i];
+        float primSdf = EvaluatePrimitive(worldPos, prim);
+        sdf = CombineSdf(sdf, primSdf, prim.Operation, prim.BlendRadius);
+    }
+
+    uint index = id.x + Dims.x * (id.y + Dims.y * id.z);
+    Voxels[index] = sdf;
+}
